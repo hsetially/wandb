@@ -191,14 +191,28 @@ func (t *Terminal) Start() error {
 	}
 
 	// input loop
+	//
+	// The loop holds its own reference to the reader for its lifetime. Stop
+	// sets t.pr to nil, and a loop that reads the field on every iteration
+	// can evaluate it after that has happened and dereference nil. Cancel
+	// and Close on the reader are what stop this loop; nilling the field is
+	// only bookkeeping for a later Start.
+	pr := t.pr
 	t.errg.Go(func() error {
 		for {
-			n, err := t.pr.Read(t.buf)
+			n, err := pr.Read(t.buf)
 			if err != nil {
 				return fmt.Errorf("reading terminal input: %w", err)
 			}
+			// Hand the event loop its own copy. t.buf is reused by the
+			// next Read, and the receiver only copies out of the slice
+			// after the send has completed, so sending t.buf[:n] lets
+			// one read's bytes be overwritten by the next before they
+			// have been consumed.
+			data := make([]byte, n)
+			copy(data, t.buf[:n])
 			select {
-			case bufc <- t.buf[:n]:
+			case bufc <- data:
 			case <-t.donec:
 				return nil
 			}
@@ -219,30 +233,48 @@ func (t *Terminal) Start() error {
 		timer := time.NewTimer(t.opts.EventTimeout)
 		timeout := time.Now().Add(t.opts.EventTimeout)
 
+		handleInput := func(data []byte) {
+			if evs.interruptsReply(buf, data) {
+				sendEvents(buf, true)
+				buf = nil
+			}
+			buf = append(buf, data...)
+			n := sendEvents(buf, false)
+			timeout = time.Now().Add(t.opts.EventTimeout)
+			timer.Stop()
+			if n > 0 {
+				buf = buf[min(n, len(buf)):]
+			}
+			if len(buf) > 0 {
+				timer.Reset(t.opts.EventTimeout)
+			}
+		}
+
 		for {
 			select {
 			case <-t.donec:
 				return nil
 			case <-timer.C:
-				expired := len(buf) > 0 && time.Now().After(timeout)
+				// The rest of the sequence can be waiting already when the
+				// loop is late to see the timeout.
+				select {
+				case data := <-bufc:
+					handleInput(data)
+					continue
+				default:
+				}
+
+				expired := len(buf) > 0 && time.Now().After(timeout) && !evs.waitsForReply(buf)
 				n := sendEvents(buf, expired)
 				if n > 0 {
 					buf = buf[min(n, len(buf)):]
 				}
-				if len(buf) > 0 {
+				// Nothing times out in an open paste, it needs more input.
+				if len(buf) > 0 && evs.paste == nil {
 					timer.Reset(t.opts.EventTimeout)
 				}
 			case data := <-bufc:
-				buf = append(buf, data...)
-				n := sendEvents(buf, false)
-				timeout = time.Now().Add(t.opts.EventTimeout)
-				timer.Stop()
-				if n > 0 {
-					buf = buf[min(n, len(buf)):]
-				}
-				if len(buf) > 0 {
-					timer.Reset(t.opts.EventTimeout)
-				}
+				handleInput(data)
 			}
 		}
 	})
